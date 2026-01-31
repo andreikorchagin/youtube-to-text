@@ -1,94 +1,114 @@
 #!/usr/bin/env python3
 """
-Podcast Transcript Cleaner
-Extracts YouTube transcripts and cleans them using Gemini Pro.
+YouTube to Markdown
+Fetches YouTube captions and distills them into concise markdown.
 """
 
 import argparse
+import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
-import urllib.request
-import json
 from pathlib import Path
+from typing import Iterable, List
+import urllib.request
 
-from google import genai
-from youtube_transcript_api import YouTubeTranscriptApi
+import certifi
+
+ENV_FILE = Path(__file__).parent / ".env"
+
+
+def load_env_file() -> None:
+    """Load key=value pairs from a local .env file into the environment."""
+    if not ENV_FILE.exists():
+        return
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
 def extract_video_id(url: str) -> str:
     """Extract video ID from various YouTube URL formats."""
     patterns = [
-        r'(?:v=|/v/|youtu\.be/)([a-zA-Z0-9_-]{11})',
-        r'(?:embed/)([a-zA-Z0-9_-]{11})',
-        r'^([a-zA-Z0-9_-]{11})$',
+        r"(?:v=|/v/|youtu\.be/)([a-zA-Z0-9_-]{11})",
+        r"(?:embed/)([a-zA-Z0-9_-]{11})",
+        r"^([a-zA-Z0-9_-]{11})$",
     ]
     for pattern in patterns:
         match = re.search(pattern, url)
         if match:
             return match.group(1)
-    raise Exception(f"Could not extract video ID from URL: {url}")
+    raise ValueError(f"Could not extract video ID from URL: {url}")
 
 
 def get_video_info(url: str) -> dict:
-    """Extract video title and ID from YouTube URL using oembed API."""
+    """Fetch video title and ID using the oEmbed endpoint (no auth required)."""
     video_id = extract_video_id(url)
-
-    # Use YouTube's oembed API to get video title (no auth required)
-    oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
+    oembed_url = (
+        "https://www.youtube.com/oembed"
+        f"?url=https://www.youtube.com/watch?v={video_id}&format=json"
+    )
     try:
-        with urllib.request.urlopen(oembed_url) as response:
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(oembed_url, context=ssl_context) as response:
             data = json.loads(response.read().decode())
             return {"title": data.get("title", "Unknown Title"), "id": video_id}
-    except Exception as e:
-        raise Exception(f"Failed to get video info: {e}")
+    except Exception as exc:
+        raise RuntimeError(f"Failed to get video info: {exc}")
 
 
-def extract_transcript(url: str) -> str:
-    """Extract transcript from YouTube video using yt-dlp."""
+def fetch_transcript_segments(url: str) -> List[str]:
+    """Fetch transcript segments using yt-dlp auto subtitles."""
     with tempfile.TemporaryDirectory() as tmpdir:
-        # Download subtitles using yt-dlp
-        result = subprocess.run(
-            [
-                "yt-dlp",
-                "--write-auto-sub",
-                "--sub-lang", "en",
-                "--skip-download",
-                "--sub-format", "vtt",
-                "-o", f"{tmpdir}/%(id)s.%(ext)s",
-                url,
-            ],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            result = subprocess.run(
+                [
+                    "yt-dlp",
+                    "--write-auto-sub",
+                    "--sub-lang",
+                    "en",
+                    "--skip-download",
+                    "--sub-format",
+                    "vtt",
+                    "-o",
+                    f"{tmpdir}/%(id)s.%(ext)s",
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("yt-dlp not found. Install it and try again.") from exc
 
         if result.returncode != 0:
-            raise Exception(f"Failed to extract transcript: {result.stderr}")
+            raise RuntimeError(f"Failed to extract transcript: {result.stderr}")
 
-        # Find the subtitle file
         vtt_files = list(Path(tmpdir).glob("*.vtt"))
         if not vtt_files:
-            raise Exception("No transcript found for this video")
+            raise RuntimeError("No transcript found for this video")
 
-        vtt_file = vtt_files[0]
+        with open(vtt_files[0], "r", encoding="utf-8") as handle:
+            content = handle.read()
 
-        # Parse VTT and extract text
-        with open(vtt_file, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        return parse_vtt(content)
+        return parse_vtt_lines(content)
 
 
-def parse_vtt(vtt_content: str) -> str:
-    """Parse VTT file and extract clean text."""
+def parse_vtt_lines(vtt_content: str) -> List[str]:
+    """Parse VTT file and return cleaned text lines."""
     lines = vtt_content.split("\n")
     text_lines = []
     seen_lines = set()
 
     for line in lines:
-        # Skip headers, timestamps, and empty lines
         line = line.strip()
         if not line:
             continue
@@ -96,216 +116,197 @@ def parse_vtt(vtt_content: str) -> str:
             continue
         if line.startswith("Kind:") or line.startswith("Language:"):
             continue
-        if re.match(r"^\d{2}:\d{2}", line):  # Timestamp line
+        if re.match(r"^\d{2}:\d{2}", line):
             continue
-        if re.match(r"^[\d\-:.\s>]+$", line):  # Cue identifier
+        if re.match(r"^[\d\-:.\s>]+$", line):
             continue
 
-        # Remove VTT formatting tags
         line = re.sub(r"<[^>]+>", "", line)
         line = re.sub(r"&nbsp;", " ", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line:
+            continue
+        if line in seen_lines:
+            continue
+        seen_lines.add(line)
+        text_lines.append(line)
 
-        # Skip duplicates (auto-subs often repeat)
-        if line not in seen_lines:
-            seen_lines.add(line)
-            text_lines.append(line)
-
-    return " ".join(text_lines)
+    return text_lines
 
 
-def generate_takeaways(transcript: str, video_title: str, api_key: str) -> str:
-    """Generate top 5 takeaways from the transcript using Gemini."""
-    client = genai.Client(api_key=api_key)
+def segments_to_paragraphs(segments: Iterable[str], max_words: int = 120) -> List[str]:
+    """Group transcript segments into readable paragraphs."""
+    paragraphs = []
+    current: List[str] = []
+    word_count = 0
 
-    prompt = f"""Read this transcript for "{video_title}" and extract the top 5 takeaways.
+    for segment in segments:
+        words = segment.split()
+        if not words:
+            continue
+        if word_count + len(words) > max_words and current:
+            paragraphs.append(" ".join(current))
+            current = words
+            word_count = len(words)
+        else:
+            current.extend(words)
+            word_count += len(words)
 
-Each takeaway should be:
-- One sentence, maximum 20 words
-- Crisp and clear with minimum jargon
-- A key insight, announcement, or important point from the video
+    if current:
+        paragraphs.append(" ".join(current))
 
-Return ONLY a bullet list with exactly 5 items. Do not include any intro text like "Here are the takeaways" - just the bullet points.
+    return paragraphs
+
+
+
+
+def distill_with_gemini(
+    transcript: str,
+    video_title: str,
+    api_key: str,
+    model: str,
+    summary_sentences: int,
+    key_points: int,
+) -> str:
+    from google import genai
+
+    prompt = f"""You are distilling a YouTube transcript into a concise markdown summary.
+
+Return ONLY markdown with exactly this structure:
+## Summary
+<one paragraph, {summary_sentences} sentences max>
+
+## Key Points
+- {key_points} bullet points max
+
+Constraints:
+- Focus on the most important ideas and decisions.
+- Avoid filler and repetition.
+- Do not include timestamps.
+- Do not include the full transcript.
+
+Video title: {video_title}
 
 TRANSCRIPT:
-{transcript}"""
-
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-    )
-    return response.text
-
-
-def clean_transcript_with_gemini(transcript: str, video_title: str, api_key: str) -> str:
-    """Use Gemini Pro to clean up the transcript."""
+{transcript}
+"""
     client = genai.Client(api_key=api_key)
-
-    prompt = f"""Clean up this podcast transcript for "{video_title}".
-
-Combine paragraphs from the same speaker, fix capitalization and punctuation, remove filler words like unnecessary "like"s "you know"s and "um"s, and remove repeated words. If there are names, use context clues to figure out who it is. Make sure all sentences are grammatical, but do not add new phrases/clauses/ideas of your own.
-
-Split the transcript into natural paragraphs, where each paragraph is maximum 200 words.
-
-For videos with multiple speakers:
-- Include the bolded speaker's name and a colon before their section
-- There should always be a line break between each speaker's section and the next (even if this results in short paragraphs)
-- Never insert a chapter heading in the middle of a single speaker's section - only between speakers
-
-After cleaning the transcript, add chapters to split up sections/themes. Give each chapter a bolded title and insert them into the transcript as subheaders (use ### markdown formatting). The title should be a single short sentence expressing the key takeaway of that chapter. Every chapter must contain at least 2 paragraphs.
-
-Otherwise, modify the original substance the minimum amount. Make sure the transcript is complete and not missing chunks. Be very meticulous.
-
-Return ONLY the cleaned transcript. Do not include any intro text like "Here's the cleaned transcript..." - just start directly with the first chapter heading and content.
-
-TRANSCRIPT:
-{transcript}"""
-
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=model,
         contents=prompt,
     )
-    return response.text
+    return response.text.strip()
 
 
 def sanitize_filename(title: str) -> str:
     """Convert video title to a safe filename."""
-    # Remove or replace problematic characters
     safe = re.sub(r'[<>:"/\\|?*]', "", title)
     safe = re.sub(r"\s+", "_", safe)
-    return safe[:100]  # Limit length
+    return safe[:100]
 
 
-def process_video(url: str, api_key: str, progress_callback=None) -> dict:
-    """
-    Process a YouTube video and return the cleaned transcript with takeaways.
+def build_markdown(
+    title: str,
+    url: str,
+    distilled_md: str,
+    transcript_paragraphs: Iterable[str] = (),
+    include_transcript: bool = False,
+) -> str:
+    markdown = f"# {title}\n\nSource: {url}\n\n{distilled_md}\n"
 
-    Args:
-        url: YouTube video URL
-        api_key: Google AI API key
-        progress_callback: Optional callback function for progress updates
+    if include_transcript:
+        transcript_md = "\n\n".join(transcript_paragraphs).strip()
+        markdown += "\n\n## Transcript\n\n" + transcript_md
 
-    Returns:
-        dict with keys: title, url, takeaways, transcript, markdown, filename
-    """
-    def update_progress(message):
-        if progress_callback:
-            progress_callback(message)
-
-    update_progress("Getting video info...")
-    info = get_video_info(url)
-
-    update_progress("Extracting transcript...")
-    raw_transcript = extract_transcript(url)
-
-    update_progress("Cleaning transcript with Gemini...")
-    transcript = clean_transcript_with_gemini(raw_transcript, info["title"], api_key)
-
-    update_progress("Generating takeaways...")
-    takeaways = generate_takeaways(transcript, info["title"], api_key)
-
-    # Build markdown content with thumbnail
-    thumbnail_url = f"https://img.youtube.com/vi/{info['id']}/maxresdefault.jpg"
-    markdown = f"![Thumbnail]({thumbnail_url})\n\n"
-    markdown += f"# {info['title']}\n\n"
-    markdown += f"Source: {url}\n\n"
-    markdown += "## Top Takeaways\n\n"
-    markdown += takeaways
-    markdown += "\n\n---\n\n"
-    markdown += "## Full Transcript\n\n"
-    markdown += transcript
-
-    filename = f"{sanitize_filename(info['title'])}.md"
-
-    return {
-        "title": info["title"],
-        "url": url,
-        "takeaways": takeaways,
-        "transcript": transcript,
-        "markdown": markdown,
-        "filename": filename,
-    }
+    return markdown.strip() + "\n"
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Extract and clean podcast transcripts from YouTube"
+        description="Fetch YouTube captions and distill them into markdown"
     )
-    parser.add_argument("url", help="YouTube video URL")
+    parser.add_argument("url", help="YouTube URL or 11-char video ID")
     parser.add_argument(
         "-o", "--output",
-        help="Output file path (default: auto-generated from video title)",
+        help="Output file path (default: ./.outputs/<video-title>.md)",
     )
     parser.add_argument(
         "--api-key",
         help="Google AI API key (or set GOOGLE_API_KEY env var)",
     )
     parser.add_argument(
-        "--raw-only",
+        "--model",
+        default="gemini-2.5-flash",
+        help="Gemini model name (default: gemini-2.5-flash)",
+    )
+    parser.add_argument(
+        "--include-transcript",
         action="store_true",
-        help="Only extract raw transcript, don't clean with Gemini",
+        help="Append the full transcript to the markdown",
+    )
+    parser.add_argument(
+        "--summary-sentences",
+        type=int,
+        default=5,
+        help="Max sentences in the summary (default: 5)",
+    )
+    parser.add_argument(
+        "--key-points",
+        type=int,
+        default=7,
+        help="Max bullet points (default: 7)",
     )
 
     args = parser.parse_args()
 
-    # Get API key
-    api_key = args.api_key or os.environ.get("GOOGLE_API_KEY")
-    if not api_key and not args.raw_only:
-        print("Error: Google AI API key required. Set GOOGLE_API_KEY or use --api-key")
-        print("Get your API key at: https://aistudio.google.com/apikey")
-        sys.exit(1)
-
     try:
-        # Get video info
+        load_env_file()
         print("Getting video info...")
         info = get_video_info(args.url)
         print(f"Video: {info['title']}")
 
-        # Extract transcript
-        print("Extracting transcript...")
-        transcript = extract_transcript(args.url)
-        print(f"Extracted {len(transcript)} characters")
+        print("Fetching transcript...")
+        segments = fetch_transcript_segments(args.url)
+        paragraphs = segments_to_paragraphs(segments)
+        transcript_text = " ".join(paragraphs).strip()
 
-        if args.raw_only:
-            final_transcript = transcript
-            takeaways = ""
-            suffix = "_raw"
-        else:
-            # Clean with Gemini
-            print("Cleaning transcript with Gemini...")
-            final_transcript = clean_transcript_with_gemini(
-                transcript, info["title"], api_key
-            )
-            # Generate takeaways
-            print("Generating takeaways...")
-            takeaways = generate_takeaways(final_transcript, info["title"], api_key)
-            suffix = ""
+        api_key = args.api_key or os.environ.get("GOOGLE_API_KEY")
+        if not api_key:
+            raise RuntimeError("GOOGLE_API_KEY is required for summarization")
 
-        # Determine output path
+        print("Distilling transcript with Gemini...")
+        distilled_md = distill_with_gemini(
+            transcript_text,
+            info["title"],
+            api_key,
+            args.model,
+            args.summary_sentences,
+            args.key_points,
+        )
+
         if args.output:
             output_path = Path(args.output)
         else:
-            filename = f"{sanitize_filename(info['title'])}{suffix}.md"
-            output_path = Path.home() / "podcast-cleaner" / "transcripts" / filename
+            filename = f"{sanitize_filename(info['title'])}.md"
+            output_path = Path.cwd() / ".outputs" / filename
 
-        # Ensure output directory exists
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write output
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(f"# {info['title']}\n\n")
-            f.write(f"Source: {args.url}\n\n")
-            if takeaways:
-                f.write("## Top Takeaways\n\n")
-                f.write(takeaways)
-                f.write("\n\n")
-            f.write("---\n\n")
-            f.write("## Full Transcript\n\n")
-            f.write(final_transcript)
+        markdown = build_markdown(
+            info["title"],
+            args.url,
+            distilled_md,
+            transcript_paragraphs=paragraphs,
+            include_transcript=args.include_transcript,
+        )
+
+        with open(output_path, "w", encoding="utf-8") as handle:
+            handle.write(markdown)
 
         print(f"\nSaved to: {output_path}")
 
-    except Exception as e:
-        print(f"Error: {e}")
+    except Exception as exc:
+        print(f"Error: {exc}")
         sys.exit(1)
 
 

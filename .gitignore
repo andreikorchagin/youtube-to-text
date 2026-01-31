@@ -15,6 +15,7 @@ transcript_cache.json
 
 # Transcripts (user-generated)
 transcripts/
+.outputs/
 
 # IDE
 .vscode/
