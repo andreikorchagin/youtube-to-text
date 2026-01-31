@@ -1,86 +1,55 @@
-# I Hate Video
+# youtube-to-text (markdown-first)
 
-Convert YouTube videos into clean, readable transcripts with AI-generated chapters and takeaways.
+Minimal CLI that turns a YouTube link into a concise markdown summary. Captions only, no video download.
 
-Tired of talks and podcasts being video-only? This tool takes any YouTube link and converts it to a grammatical transcript with chapters and top takeaways.
+## What it does
 
-![Screenshot](i-hate-video-example.png)
+- Fetches captions from YouTube (no API key required)
+- Distills the transcript into a short summary + key points
+- Outputs a single markdown file
+- Optional: append full transcript
 
-## Features
+## Quickstart
 
-- Extracts transcripts from YouTube videos
-- Cleans up auto-generated captions using Gemini AI
-- Adds chapter headers based on content themes
-- Generates top 5 takeaways with direct quotes
-- Includes video thumbnail
-- MS Word 2003-inspired interface
-- Export as Markdown (.md) or PDF
-- Font selection (Arial, Comic Sans, Georgia, Tahoma, Times New Roman, Wingdings)
-- Zoom controls for adjusting text size
-- Persistent cache saves results to disk
+```bash
+python3.10 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 
-## Prerequisites
+python clean_podcast.py "https://www.youtube.com/watch?v=VIDEO_ID"
+```
 
-- Python 3.10+
-- A Google AI API key (for Gemini)
+Output: `./.outputs/<video-title>.md`
 
-## Setup
+## Using Gemini (better distillation)
 
-1. **Clone the repo**
-   ```bash
-   git clone https://github.com/jaswsunny/youtube-to-text.git
-   cd youtube-to-text
-   ```
+Set a Google AI API key to get higher‑quality summaries (requires Python 3.10+):
 
-2. **Create a virtual environment**
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   ```
+```bash
+export GOOGLE_API_KEY=your_key
+python clean_podcast.py "https://www.youtube.com/watch?v=VIDEO_ID"
+```
 
-3. **Install dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
+You can also put `GOOGLE_API_KEY=your_key` in a local `.env` file.
 
-4. **Get a Google AI API key**
-   - Go to [Google AI Studio](https://aistudio.google.com/apikey)
-   - Create an API key
+Gemini is required; the command will error if the key is missing.
 
-5. **Create a `.env` file**
-   ```bash
-   echo "GOOGLE_API_KEY=your_api_key_here" > .env
-   ```
+## Options
 
-6. **Run the app**
-   ```bash
-   python app.py
-   ```
-
-7. **Open in browser**
-   - Go to http://127.0.0.1:8080
-
-## Usage
-
-1. Paste a YouTube URL into the input field
-2. Click "Textify"
-3. Wait for the transcript to be processed (this may take a few minutes)
-4. Read the transcript in the viewer
-5. Use the font dropdown and zoom controls to customize the view
-6. Click "Save" and choose Markdown or PDF to download
+```bash
+python clean_podcast.py URL \
+  --include-transcript \
+  --summary-sentences 5 \
+  --key-points 7 \
+  --model gemini-2.5-flash \
+  --output ./my-notes.md
+```
 
 ## Notes
 
-- Requires videos to have captions (auto-generated or manual)
-- Transcripts are cached to disk (`transcript_cache.json`) and persist across restarts
-
-## Tech Stack
-
-- Flask (Python web framework)
-- yt-dlp (YouTube transcript extraction)
-- Google Gemini AI (transcript cleaning)
-- fpdf2 (PDF generation)
-- marked.js (Markdown rendering)
+- Works only for videos with captions available.
+- Requires `yt-dlp` (installed via `pip install -r requirements.txt`).
+- Summaries are produced by Gemini; a key is required.
 
 ## License
 
